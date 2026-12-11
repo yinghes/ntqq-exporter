@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ntqq-exporter"
+version = "0.1.0"
+description = "Export your own QQ (NTQQ) chat history from the local encrypted database"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "ntqq-exporter contributors" }]
+keywords = ["qq", "ntqq", "chat", "export", "sqlcipher", "frida"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+]
+
+dependencies = []
+
+[project.optional-dependencies]
+crypto = ["cryptography>=41.0.0"]
+hook = ["frida>=16.0.0"]
+all = ["cryptography>=41.0.0", "frida>=16.0.0"]
+
+[project.scripts]
+ntqq-exporter = "ntqq_exporter.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ntqq_exporter*"]

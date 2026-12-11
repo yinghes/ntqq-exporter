@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 密钥与解密产物，绝不能提交
+keys.json
+key_map.json
+*.db
+*.db-wal
+*.db-shm
+*.bak
+*_plain.db
+*.csv
+*.xlsx
+
+# 抓取过程中的中间文件
+output/
+*.log
