@@ -5,11 +5,11 @@
     # 1. 看本机有什么
     python -m ntqq_exporter locate
 
-    # 2. 抓密钥（需要 QQ 在线，并在等待期间触发一次开库）
-    python -m ntqq_exporter key --wait 180
+    # 2. 抓口令（需要 QQ 在线）
+    python -m ntqq_exporter key --wait 120 --out keys.json
 
-    # 3. 解密主库
-    python -m ntqq_exporter decrypt --key <hex> --out decrypted.db
+    # 3. 解密主库（口令 → 密钥的派生在这一步做）
+    python -m ntqq_exporter decrypt --key keys.json --out decrypted.db
 
     # 4. 看会话
     python -m ntqq_exporter list --db decrypted.db
@@ -24,9 +24,18 @@ import argparse
 import json
 import os
 import sys
+import time
 
 from . import __version__
-from .decrypt import decrypt_database, read_salt, scan_databases, is_encrypted
+from .decrypt import (
+    KDF_HASH,
+    KDF_ITERATIONS,
+    decrypt_database,
+    is_encrypted,
+    probe_key,
+    read_salt,
+    scan_databases,
+)
 from .exporter import export_conversation, list_conversations, self_uin
 from .locate import (
     data_root,
@@ -67,12 +76,17 @@ def cmd_locate(args) -> int:
 
 
 def cmd_key(args) -> int:
-    from .frida_hook import capture_keys
+    from .frida_hook import capture_keys, locate_key_functions
+
+    if args.show_targets:
+        specs = locate_key_functions(args.wrapper)
+        _json([{"label": s.label, "rva": hex(s.rva), "args": s.nargs} for s in specs])
+        return 0
 
     try:
         keys = capture_keys(
             wait_seconds=args.wait,
-            match_file=args.file,
+            wrapper_path=args.wrapper,
             on_event=lambda kind, payload: print(f"[{kind}] {payload}", file=sys.stderr),
         )
     except RuntimeError as exc:
@@ -80,7 +94,7 @@ def cmd_key(args) -> int:
         return 1
 
     if not keys:
-        print("没抓到密钥。常见原因：\n"
+        print("没抓到口令。常见原因：\n"
               "  · QQ 已经把库打开了，钩子挂晚了\n"
               "  · 等待期间没有触发开库动作\n"
               "建议：保持钩子运行，然后在 QQ 里打开消息管理器或导出一份聊天记录。",
@@ -88,7 +102,8 @@ def cmd_key(args) -> int:
         return 2
 
     payload = [
-        {"file": k.file_name, "path": k.db_path, "nKey": k.n_key, "key": k.key_hex}
+        {"db": k.db_ptr, "dbName": k.db_name, "nKey": k.n_key,
+         "key": k.key_hex, "source": k.source}
         for k in keys
     ]
     _json(payload)
@@ -100,8 +115,41 @@ def cmd_key(args) -> int:
     return 0
 
 
+def _load_secrets(key_arg: str) -> list[bytes]:
+    """密钥来源：64/32 位十六进制串，或 key 命令输出的 JSON（单条或列表）。"""
+    candidate = key_arg.strip()
+    if len(candidate) in (32, 64) and all(c in "0123456789abcdefABCDEF" for c in candidate):
+        return [bytes.fromhex(candidate)]
+
+    with open(key_arg, encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    entries = data if isinstance(data, list) else [data]
+    secrets = []
+    for entry in entries:
+        value = entry if isinstance(entry, str) else entry.get("key")
+        if not value:
+            continue
+        try:
+            secrets.append(bytes.fromhex(value))
+        except ValueError:
+            continue
+    return secrets
+
+
+def _pick_db(explicit: str | None) -> str | None:
+    """没指定时取最大的那个 nt_msg.db——多账号下通常就是当前在用的账号。"""
+    if explicit:
+        return explicit
+    accounts = [a for a in list_accounts() if a.get("has_msg_db")]
+    if not accounts:
+        return None
+    accounts.sort(key=lambda a: os.path.getsize(a["msg_db"]), reverse=True)
+    return accounts[0]["msg_db"]
+
+
 def cmd_decrypt(args) -> int:
-    src = args.db or _pick_msg_db()
+    src = _pick_db(args.db)
     if not src:
         print("找不到 nt_msg.db，请用 --db 指定", file=sys.stderr)
         return 1
@@ -109,29 +157,49 @@ def cmd_decrypt(args) -> int:
         print(f"{src} 不是加密库（可能已经是明文）", file=sys.stderr)
         return 1
 
-    key_path = args.key
-    if len(key_path) == 64:
-        key_hex = key_path
-    else:
-        try:
-            with open(key_path, encoding="utf-8") as fh:
-                data = json.load(fh)
-            first = data[0] if isinstance(data, list) else data
-            key_hex = first["key"]
-        except Exception as exc:
-            print(f"读密钥文件失败：{exc}", file=sys.stderr)
-            return 1
-
-    key = bytes.fromhex(key_hex)
-    salt = read_salt(src)
-    print(f"源文件 {src}\nsalt {salt.hex()}\n密钥 {len(key)} 字节", file=sys.stderr)
+    secrets = _load_secrets(args.key)
+    if not secrets:
+        print("密钥文件里没有可用的 key 字段", file=sys.stderr)
+        return 1
 
     out = args.out or os.path.splitext(src)[0] + "_plain.db"
-    stats = decrypt_database(
-        src, out, key,
-        progress=lambda done, total: print(f"  {done}/{total}", file=sys.stderr),
-    )
-    _json({**stats, "salt": salt.hex()})
+    print(f"源文件 {src}\nsalt {read_salt(src).hex()}\n候选口令 {len(secrets)} 个",
+          file=sys.stderr)
+
+    started = time.time()
+    try:
+        stats = decrypt_database(
+            src, out, secrets,
+            raw_key=args.raw_key,
+            iterations=args.iter,
+            hash_name=args.hash,
+            progress=lambda done, total: print(f"  {done}/{total}", file=sys.stderr),
+        )
+    except ValueError as exc:
+        print(f"解密失败：{exc}", file=sys.stderr)
+        print("提示：如果这是 9.7~9.9 的老库，试试 --raw-key；"
+              "如果是新版本，确认 key 命令是在开库动作之前挂上的。", file=sys.stderr)
+        return 2
+
+    stats["seconds"] = round(time.time() - started, 2)
+    _json(stats)
+    return 0
+
+
+def cmd_probe(args) -> int:
+    """只解页 1 做校验，不写整库。排查密钥问题时用。"""
+    src = _pick_db(args.db)
+    if not src:
+        print("找不到 nt_msg.db，请用 --db 指定", file=sys.stderr)
+        return 1
+
+    secrets = _load_secrets(args.key)
+    for secret in secrets:
+        key, info = probe_key(src, secret, raw_key=args.raw_key,
+                              iterations=args.iter, hash_name=args.hash)
+        info["secret_prefix"] = secret[:4].hex()
+        info["matched"] = bool(key)
+        _json(info)
     return 0
 
 
@@ -178,14 +246,6 @@ def cmd_bak(args) -> int:
     return 0
 
 
-def _pick_msg_db() -> str | None:
-    accounts = list_accounts()
-    for acc in accounts:
-        if acc.get("has_msg_db"):
-            return acc["msg_db"]
-    return None
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ntqq_exporter",
@@ -197,17 +257,35 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("locate", help="查看 QQ 安装目录与数据库位置")
     p.set_defaults(func=cmd_locate)
 
-    p = sub.add_parser("key", help="从运行中的 QQ 进程抓取数据库密钥")
+    p = sub.add_parser("key", help="从运行中的 QQ 进程抓数据库口令")
     p.add_argument("--wait", type=int, default=180, help="等待秒数，默认 180")
-    p.add_argument("--file", help="只等某个文件名，如 nt_msg.db")
     p.add_argument("--out", help="把结果写到 JSON 文件")
+    p.add_argument("--wrapper", help="手动指定 wrapper.node 路径")
+    p.add_argument("--show-targets", action="store_true",
+                   help="只打印定位到的函数地址，不挂钩")
     p.set_defaults(func=cmd_key)
 
     p = sub.add_parser("decrypt", help="解密 nt_msg.db")
     p.add_argument("--db", help="加密库路径，默认自动找第一个账号的 nt_msg.db")
-    p.add_argument("--key", required=True, help="64 位十六进制密钥，或 key 命令输出的 JSON 路径")
+    p.add_argument("--key", required=True,
+                   help="十六进制口令/密钥，或 key 命令输出的 JSON 路径")
     p.add_argument("--out", help="输出路径")
+    p.add_argument("--raw-key", action="store_true",
+                   help="把输入当作裸 AES 密钥，不做 PBKDF2 派生（老版本用）")
+    p.add_argument("--iter", type=int, default=KDF_ITERATIONS,
+                   help=f"PBKDF2 迭代次数，默认 {KDF_ITERATIONS}")
+    p.add_argument("--hash", default=KDF_HASH,
+                   choices=("sha1", "sha256", "sha512"),
+                   help=f"PBKDF2 摘要算法，默认 {KDF_HASH}")
     p.set_defaults(func=cmd_decrypt)
+
+    p = sub.add_parser("probe", help="只校验页 1，判断口令对不对")
+    p.add_argument("--db", help="加密库路径")
+    p.add_argument("--key", required=True, help="口令/密钥或 JSON 路径")
+    p.add_argument("--raw-key", action="store_true")
+    p.add_argument("--iter", type=int, default=KDF_ITERATIONS)
+    p.add_argument("--hash", default=KDF_HASH, choices=("sha1", "sha256", "sha512"))
+    p.set_defaults(func=cmd_probe)
 
     p = sub.add_parser("list", help="列出会话")
     p.add_argument("--db", required=True, help="已解密库路径")

@@ -9,6 +9,7 @@ venv/
 # 密钥与解密产物，绝不能提交
 keys.json
 key_map.json
+key_hits.json
 *.db
 *.db-wal
 *.db-shm

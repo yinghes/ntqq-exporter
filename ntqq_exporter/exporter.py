@@ -41,8 +41,6 @@ F_SELF = 40033
 F_TS = 40050
 F_BODY = 40800
 
-SELF_UIN_HINT = "40033"
-
 
 def _text(value) -> str:
     if isinstance(value, bytes):
@@ -59,14 +57,18 @@ def _query(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list:
         return []
 
 
+def _table(kind: str) -> tuple[str, str]:
+    if kind == "c2c":
+        return "c2c_msg_table", f'"{F_PEER}"'
+    return "group_msg_table", f'"{F_GROUP}"'
+
+
 def list_conversations(db_path: str, kind: str = "c2c") -> list[dict]:
     """列出会话及各自的条数。
 
     返回 [{uid, count}]，按条数降序。`kind` 取 `c2c` 或 `group`。
     """
-    table = "c2c_msg_table" if kind == "c2c" else "group_msg_table"
-    peer_field = f'"{F_PEER}"' if kind == "c2c" else f'"{F_GROUP}"'
-
+    table, peer_field = _table(kind)
     conn = sqlite3.connect(db_path, timeout=30)
     try:
         rows = _query(
@@ -77,10 +79,7 @@ def list_conversations(db_path: str, kind: str = "c2c") -> list[dict]:
     finally:
         conn.close()
 
-    out = []
-    for peer, count in rows:
-        out.append({"uid": _text(peer), "count": count})
-    return out
+    return [{"uid": _text(peer), "count": count} for peer, count in rows]
 
 
 def self_uin(db_path: str) -> str | None:
@@ -99,28 +98,53 @@ def self_uin(db_path: str) -> str | None:
     return None
 
 
+def _select_rows(conn: sqlite3.Connection, kind: str, peer_uid: str,
+                 limit: int | None) -> list:
+    """先只取小字段，把目标会话的行定位出来。
+
+    优先让 SQLite 自己过滤（900 MB 的库上也只要几十毫秒）；
+    万一字段是 BLOB 导致比较不上，再退回全表扫描 + Python 过滤。
+    """
+    table, peer_field = _table(kind)
+    cols = (f'SELECT rowid, "{F_MSG_ID}", "{F_SENDER}", {peer_field}, "{F_TS}" '
+            f'FROM {table}')
+
+    if kind == "c2c":
+        where = f'WHERE {peer_field} = ? OR "{F_SENDER}" = ?'
+        params: tuple = (peer_uid, peer_uid)
+    else:
+        where = f'WHERE {peer_field} = ?'
+        params = (peer_uid,)
+
+    sql = f"{cols} {where} ORDER BY \"{F_TS}\""
+    if limit:
+        sql += " LIMIT ?"
+        params = params + (limit,)
+
+    rows = _query(conn, sql, params)
+    if rows:
+        return rows
+
+    # 兜底：全表取小字段后自己比
+    rows = _query(conn, cols)
+    selected = [r for r in rows
+                if _text(r[3]) == peer_uid or _text(r[2]) == peer_uid]
+    selected.sort(key=lambda r: r[4] or 0)
+    return selected[:limit] if limit else selected
+
+
 def iter_messages(db_path: str, peer_uid: str, kind: str = "c2c",
                   limit: int | None = None) -> Iterable[dict]:
     """逐条产出某个会话的消息。
 
     分两步读：先拿小字段（快、稳），再逐行取消息体（坏行跳过）。
     """
-    table = "c2c_msg_table" if kind == "c2c" else "group_msg_table"
-    peer_field = f'"{F_PEER}"' if kind == "c2c" else f'"{F_GROUP}"'
-
+    table, _peer_field = _table(kind)
     conn = sqlite3.connect(db_path, timeout=30)
     try:
-        meta = _query(
-            conn,
-            f'SELECT rowid, "{F_MSG_ID}", "{F_SENDER}", "{F_PEER}", '
-            f'"{F_TS}" FROM {table}',
-        )
+        rows = _select_rows(conn, kind, peer_uid, limit)
 
-        selected = [m for m in meta if _text(m[3]) == peer_uid or _text(m[2]) == peer_uid]
-        if limit:
-            selected = selected[:limit]
-
-        for rowid, msg_id, sender, peer, ts in selected:
+        for rowid, msg_id, sender, peer, ts in rows:
             blob = None
             try:
                 fetched = conn.execute(
@@ -164,7 +188,9 @@ def export_conversation(db_path: str, peer_uid: str, out_csv: str,
     records = [r for r in records if r["timestamp"]]
     records.sort(key=lambda r: r["timestamp"])
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_csv)) or ".", exist_ok=True)
+    out_dir = os.path.dirname(os.path.abspath(out_csv))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
 
     with open(out_csv, "w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.writer(fh)
